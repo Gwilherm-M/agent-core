@@ -1,3 +1,5 @@
+from datetime import datetime
+
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
@@ -19,6 +21,21 @@ from app.schemas.action import (
 )
 
 router = APIRouter(tags=["actions"])
+
+
+def _naive(dt: datetime | None) -> datetime | None:
+    # SQLite stores datetimes without timezone info; compare on the naive part.
+    return dt.replace(tzinfo=None) if dt is not None else None
+
+
+def _check_chronology(started_at: datetime | None, finished_at: datetime | None) -> None:
+    started = _naive(started_at)
+    finished = _naive(finished_at)
+    if started is not None and finished is not None and finished < started:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="finished_at must be later than or equal to started_at",
+        )
 
 
 def _get_experiment_or_404(experiment_id: int, db: Session) -> Experiment:
@@ -71,18 +88,31 @@ def list_actions_response(
     response_model=ActionResponse,
     status_code=status.HTTP_201_CREATED,
     summary="Record a new action for an agent",
-    responses={404: {"description": "Agent or experiment not found"}},
+    responses={
+        404: {"description": "Agent or experiment not found"},
+        409: {"description": "Agent is deactivated"},
+    },
 )
 def create_action(
     agent_id: int, payload: ActionCreate, db: Session = Depends(get_db)
 ) -> Action:
-    if db.get(Agent, agent_id) is None:
+    agent = db.get(Agent, agent_id)
+    if agent is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Agent {agent_id} not found",
         )
+    if not agent.is_active:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"Agent {agent_id} is deactivated and cannot record new actions",
+        )
     if payload.experiment_id is not None:
         _get_experiment_or_404(payload.experiment_id, db)
+    # finished_at cannot be provided at creation time (actions always start
+    # as 'started'), so the chronology rule cannot be violated here; the
+    # check is kept so the invariant holds on every write path.
+    _check_chronology(payload.started_at, None)
     action = Action(
         agent_id=agent_id,
         **payload.model_dump(),
@@ -145,6 +175,7 @@ def get_action(action_id: int, db: Session = Depends(get_db)) -> Action:
     responses={
         404: {"description": "Action or experiment not found"},
         409: {"description": "Action is finalised or transition is invalid"},
+        422: {"description": "Chronology is invalid (finished_at < started_at)"},
     },
 )
 def update_action(
@@ -184,7 +215,14 @@ def update_action(
         # Finalising: record the end of execution unless the agent explicitly
         # reported finished_at. Never fabricate dates.
         if updates.get("finished_at") is None:
-            action.finished_at = utcnow()
+            updates["finished_at"] = utcnow()
+
+    # Validate the merged state (existing + submitted dates, including an
+    # automatically recorded finished_at) before mutating anything, so an
+    # invalid chronology leaves the action untouched.
+    effective_started = updates.get("started_at", action.started_at)
+    effective_finished = updates.get("finished_at", action.finished_at)
+    _check_chronology(effective_started, effective_finished)
 
     for field, value in updates.items():
         setattr(action, field, value)

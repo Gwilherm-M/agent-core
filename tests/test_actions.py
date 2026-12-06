@@ -223,3 +223,148 @@ def test_delete_action(client, created_agent):
 
     assert client.delete(f"/api/v1/actions/{action['id']}").status_code == 204
     assert client.get(f"/api/v1/actions/{action['id']}").status_code == 404
+
+
+def test_create_action_deactivated_agent_returns_409(client, created_agent):
+    response = client.patch(
+        f"/api/v1/agents/{created_agent['id']}", json={"is_active": False}
+    )
+    assert response.status_code == 200
+
+    response = client.post(
+        f"/api/v1/agents/{created_agent['id']}/actions",
+        json={"action_type": "search"},
+    )
+    assert response.status_code == 409
+    assert "deactivated" in response.json()["detail"]
+
+
+def test_reactivated_agent_can_create_actions_again(client, created_agent):
+    agent_id = created_agent["id"]
+    client.patch(f"/api/v1/agents/{agent_id}", json={"is_active": False})
+    assert (
+        client.post(
+            f"/api/v1/agents/{agent_id}/actions", json={"action_type": "search"}
+        ).status_code
+        == 409
+    )
+
+    client.patch(f"/api/v1/agents/{agent_id}", json={"is_active": True})
+    response = client.post(
+        f"/api/v1/agents/{agent_id}/actions", json={"action_type": "search"}
+    )
+    assert response.status_code == 201
+
+
+def test_create_action_without_dates_succeeds(client, created_agent):
+    response = client.post(
+        f"/api/v1/agents/{created_agent['id']}/actions",
+        json={"action_type": "compute"},
+    )
+    assert response.status_code == 201
+    assert response.json()["started_at"] is None
+    assert response.json()["finished_at"] is None
+
+
+def test_create_action_with_started_at_only_succeeds(client, created_agent):
+    response = client.post(
+        f"/api/v1/agents/{created_agent['id']}/actions",
+        json={"action_type": "compute", "started_at": "2025-12-01T09:00:00Z"},
+    )
+    assert response.status_code == 201
+    assert response.json()["started_at"].startswith("2025-12-01T09:00:00")
+
+
+def test_update_finished_at_only_while_started_succeeds(client, created_agent):
+    action = client.post(
+        f"/api/v1/agents/{created_agent['id']}/actions",
+        json={"action_type": "compute"},
+    ).json()
+
+    response = client.patch(
+        f"/api/v1/actions/{action['id']}",
+        json={"finished_at": "2025-12-01T10:00:00Z"},
+    )
+    assert response.status_code == 200
+    assert response.json()["status"] == "started"
+    assert response.json()["finished_at"].startswith("2025-12-01T10:00:00")
+
+
+def test_update_coherent_dates_succeeds(client, created_agent):
+    action = client.post(
+        f"/api/v1/agents/{created_agent['id']}/actions",
+        json={"action_type": "compute"},
+    ).json()
+
+    response = client.patch(
+        f"/api/v1/actions/{action['id']}",
+        json={
+            "status": "success",
+            "started_at": "2025-12-01T09:00:00Z",
+            "finished_at": "2025-12-01T09:05:00Z",
+        },
+    )
+    assert response.status_code == 200
+    data = response.json()
+    assert data["started_at"].startswith("2025-12-01T09:00:00")
+    assert data["finished_at"].startswith("2025-12-01T09:05:00")
+
+
+def test_update_finished_at_before_started_at_returns_422(client, created_agent):
+    action = client.post(
+        f"/api/v1/agents/{created_agent['id']}/actions",
+        json={"action_type": "compute", "started_at": "2025-12-01T10:00:00Z"},
+    ).json()
+
+    response = client.patch(
+        f"/api/v1/actions/{action['id']}",
+        json={"finished_at": "2025-12-01T09:00:00Z"},
+    )
+    assert response.status_code == 422
+    assert "finished_at" in response.json()["detail"]
+
+    # Nothing must have been persisted.
+    stored = client.get(f"/api/v1/actions/{action['id']}").json()
+    assert stored["finished_at"] is None
+
+
+def test_update_started_at_after_existing_finished_at_returns_422(
+    client, created_agent
+):
+    action = client.post(
+        f"/api/v1/agents/{created_agent['id']}/actions",
+        json={"action_type": "compute"},
+    ).json()
+    assert (
+        client.patch(
+            f"/api/v1/actions/{action['id']}",
+            json={"finished_at": "2025-12-01T10:00:00Z"},
+        ).status_code
+        == 200
+    )
+
+    response = client.patch(
+        f"/api/v1/actions/{action['id']}",
+        json={"started_at": "2025-12-01T11:00:00Z"},
+    )
+    assert response.status_code == 422
+
+
+def test_auto_finished_at_before_reported_started_at_returns_422(
+    client, created_agent
+):
+    # started_at reported in the future (clock skew): the automatically
+    # recorded finished_at (now) would be earlier than started_at.
+    action = client.post(
+        f"/api/v1/agents/{created_agent['id']}/actions",
+        json={"action_type": "compute", "started_at": "2999-01-01T00:00:00Z"},
+    ).json()
+
+    response = client.patch(
+        f"/api/v1/actions/{action['id']}", json={"status": "success"}
+    )
+    assert response.status_code == 422
+
+    stored = client.get(f"/api/v1/actions/{action['id']}").json()
+    assert stored["status"] == "started"
+    assert stored["finished_at"] is None
